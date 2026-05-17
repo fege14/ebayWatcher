@@ -1,0 +1,9 @@
+# eBay.de search terms to watch. One per line.
+# Blank lines and lines starting with # are ignored.
+#
+# Matching: title must contain EVERY token of the query (case-insensitive,
+# order doesn't matter, punctuation/symbols like ®/-/_ are ignored).
+# So "Lego 40893" matches "LEGO® 40893 Grond", "40893 Lego Grond",
+# "LEGO-40893" etc., but not "Lego Star Wars Set".
+
+Lego 40893

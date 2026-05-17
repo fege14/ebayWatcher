@@ -1,0 +1,339 @@
+import os
+import pathlib
+import random
+import re
+import signal
+import sys
+import time
+from urllib.parse import quote_plus
+
+import requests
+from playwright.sync_api import sync_playwright
+
+_BLOCKED_RESOURCE_TYPES = {"image", "font", "media"}
+_JITTER_SECONDS = 5
+_BROWSER_RECYCLE_SECONDS = 30 * 60
+
+NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
+NTFY_SERVER = os.environ.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
+POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
+# Local portable Chrome works around Akamai's headless-Chromium fingerprint
+# block. If the path doesn't exist (e.g. on a GH runner), fall back to
+# Playwright's bundled chromium.
+BROWSER_PATH = os.environ.get(
+    "EBAY_BROWSER_PATH",
+    r"C:\Users\rock2\Downloads\GoogleChromePortable\App\Chrome-bin\chrome.exe",
+)
+HEADLESS = os.environ.get("EBAY_HEADLESS", "1") == "1"
+# Residential proxy (optional). Required on GH Actions because cloud-runner
+# IPs get 403'd by eBay's Akamai edge. Locally leave unset → direct connect.
+PROXY_SERVER = os.environ.get("EBAY_PROXY_SERVER", "").strip()
+PROXY_USER = os.environ.get("EBAY_PROXY_USER", "").strip()
+PROXY_PASS = os.environ.get("EBAY_PROXY_PASS", "").strip()
+
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+
+PROFILE_DIR = pathlib.Path(__file__).resolve().parent / "profile"
+
+
+def load_searches():
+    path = pathlib.Path(__file__).with_name("searches.txt")
+    out = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if line and not line.startswith("#"):
+            out.append(line)
+    return out
+
+
+_NORMALIZE_RE = re.compile(r"[^\w\d]+", re.UNICODE)
+
+
+def _normalize(s: str) -> str:
+    # Lowercase + collapse any run of non-alphanumerics (incl. ®, ™, -, /, _, .)
+    # to a single space. Makes "LEGO® 40893", "Lego-40893", "LEGO_40893" all
+    # normalize to "lego 40893" so substring/phrase matching is robust.
+    return _NORMALIZE_RE.sub(" ", (s or "").lower()).strip()
+
+
+def title_matches(title: str, query: str) -> bool:
+    """eBay's SRP returns 'related' items. Filter client-side: title must
+    contain every token of the query (case-insensitive, order doesn't matter,
+    punctuation/symbols ignored)."""
+    norm_title = _normalize(title)
+    return all(tok in norm_title for tok in _normalize(query).split() if tok)
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def notify(title, message, url=None, priority="default", tags="package"):
+    if not NTFY_TOPIC:
+        log(f"NOTIFY (dry-run) | {title} | {message}")
+        return
+    headers = {
+        "Title": title.encode("utf-8"),
+        "Priority": priority,
+        "Tags": tags,
+    }
+    if url:
+        headers["Click"] = url
+    try:
+        requests.post(
+            f"{NTFY_SERVER}/{NTFY_TOPIC}",
+            data=message.encode("utf-8"),
+            headers=headers,
+            timeout=10,
+        )
+    except Exception as e:
+        log(f"notify error: {e}")
+
+
+def search_url(query):
+    # _sop=10 = newly listed first
+    return f"https://www.ebay.de/sch/i.html?_nkw={quote_plus(query)}&_sop=10"
+
+
+# Card structure on the modern SRP:
+#   .s-card__title  — listing title (one per real card)
+#   .s-card__price  — listing price
+#   a.s-card__link[href*="/itm/<numeric-id>"]  — the canonical link
+# Placeholder ad slot uses ID 123456 with title "Shop on eBay" — skipped.
+# Title's innerText sometimes appends the "Wird in neuem Fenster geöffnet"
+# aria-label from a sibling; we keep only the first non-empty line.
+_EXTRACT_JS = r"""
+() => {
+    const out = [];
+    const seen = new Set();
+    const titleEls = document.querySelectorAll('.s-card__title');
+    for (const titleEl of titleEls) {
+        let node = titleEl;
+        let link = null;
+        for (let i = 0; i < 6 && node; i++) {
+            link = node.querySelector('a[href*="/itm/"]') || node.closest('a[href*="/itm/"]');
+            if (link) break;
+            node = node.parentElement;
+        }
+        if (!link) continue;
+        const m = (link.href || '').match(/\/itm\/(\d+)/);
+        if (!m) continue;
+        const id = m[1];
+        if (id === '123456') continue;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const rawTitle = (titleEl.innerText || titleEl.textContent || '').trim();
+        const title = rawTitle.split('\n')[0].trim();
+        let priceText = '';
+        node = titleEl;
+        for (let i = 0; i < 6 && node; i++) {
+            const p = node.querySelector('.s-card__price');
+            if (p) { priceText = (p.innerText || p.textContent || '').trim(); break; }
+            node = node.parentElement;
+        }
+        out.push({ id: id, title: title, price: priceText, link: 'https://www.ebay.de/itm/' + id });
+    }
+    return out;
+}
+"""
+
+
+def dismiss_consent(page):
+    for sel in (
+        "button:has-text('Alle akzeptieren')",
+        "button:has-text('Accept all')",
+        "#gdpr-banner-accept",
+    ):
+        try:
+            btn = page.locator(sel).first
+            if btn.is_visible(timeout=1500):
+                btn.click(timeout=2000)
+                return
+        except Exception:
+            pass
+
+
+def warm_homepage(page):
+    """Visit ebay.de homepage to seed Akamai cookies — cold-loading /sch/ directly returns 403."""
+    page.goto("https://www.ebay.de/", wait_until="domcontentloaded", timeout=30_000)
+    dismiss_consent(page)
+    page.wait_for_timeout(1500)
+
+
+def read_listings(page, query):
+    page.goto(search_url(query), wait_until="domcontentloaded", timeout=30_000)
+    try:
+        page.wait_for_selector(".s-card__title", timeout=8000)
+    except Exception:
+        pass
+    items = page.evaluate(_EXTRACT_JS)
+    return [it for it in items if it.get("id")]
+
+
+def main():
+    searches = load_searches()
+    if not searches:
+        log("ERROR: searches.txt is empty")
+        return 1
+    if not NTFY_TOPIC:
+        log("WARN: NTFY_TOPIC not set — running in dry-run mode")
+
+    PROFILE_DIR.mkdir(exist_ok=True)
+
+    # None = needs baseline; otherwise set of seen IDs
+    seen = {q: None for q in searches}
+    stop = {"flag": False}
+
+    def _stop(*_):
+        stop["flag"] = True
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    def _route(route):
+        if route.request.resource_type in _BLOCKED_RESOURCE_TYPES:
+            route.abort()
+        else:
+            route.continue_()
+
+    use_portable = pathlib.Path(BROWSER_PATH).exists()
+    proxy_label = PROXY_SERVER or "direct"
+    log(
+        f"started | searches={len(searches)} | poll={POLL_SECONDS}s | "
+        f"chrome={'portable' if use_portable else 'bundled'} | proxy={proxy_label}"
+    )
+    notify(
+        "eBay monitor started",
+        f"Watching {len(searches)} searches",
+        priority="low",
+        tags="bell",
+    )
+
+    session_attempt = 0
+    while not stop["flag"]:
+        session_attempt += 1
+        try:
+            with sync_playwright() as pw:
+                def _new_context():
+                    kwargs = dict(
+                        user_data_dir=str(PROFILE_DIR),
+                        headless=HEADLESS,
+                        user_agent=UA,
+                        locale="de-DE",
+                        viewport={"width": 1366, "height": 900},
+                        args=[
+                            "--no-first-run",
+                            "--no-default-browser-check",
+                            "--disable-popup-blocking",
+                            "--disable-blink-features=AutomationControlled",
+                        ],
+                    )
+                    if use_portable:
+                        kwargs["executable_path"] = BROWSER_PATH
+                    if PROXY_SERVER:
+                        proxy = {"server": PROXY_SERVER}
+                        if PROXY_USER:
+                            proxy["username"] = PROXY_USER
+                        if PROXY_PASS:
+                            proxy["password"] = PROXY_PASS
+                        kwargs["proxy"] = proxy
+                    c = pw.chromium.launch_persistent_context(**kwargs)
+                    c.add_init_script(
+                        "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+                    )
+                    c.route("**/*", _route)
+                    p = c.pages[0] if c.pages else c.new_page()
+                    warm_homepage(p)
+                    return c, p
+
+                ctx, page = _new_context()
+                browser_started = time.time()
+                consecutive_errors = 0
+
+                while not stop["flag"]:
+                    if time.time() - browser_started > _BROWSER_RECYCLE_SECONDS:
+                        log("recycling browser")
+                        try:
+                            ctx.close()
+                        except Exception as e:
+                            log(f"ctx close error: {e}")
+                        ctx, page = _new_context()
+                        browser_started = time.time()
+
+                    for q in searches:
+                        if stop["flag"]:
+                            break
+                        try:
+                            raw_items = read_listings(page, q)
+                            consecutive_errors = 0
+                        except Exception as e:
+                            consecutive_errors += 1
+                            log(f"error | {q} | {e} (consec={consecutive_errors})")
+                            if consecutive_errors >= 2:
+                                log("recreating page after consecutive errors")
+                                try:
+                                    page.close()
+                                except Exception:
+                                    pass
+                                page = ctx.new_page()
+                                warm_homepage(page)
+                            if consecutive_errors >= 5:
+                                raise RuntimeError(f"consecutive_errors={consecutive_errors}")
+                            continue
+
+                        # Empty SRP usually means Akamai re-blocked or the page
+                        # didn't render in time — treat as transient (don't
+                        # touch baseline, don't alert).
+                        if not raw_items:
+                            log(f"transient empty SRP | {q}")
+                            continue
+
+                        items = [it for it in raw_items if title_matches(it.get("title", ""), q)]
+                        ids = {it["id"] for it in items}
+
+                        if seen[q] is None:
+                            seen[q] = ids
+                            log(f"baseline {q} | {len(ids)} match / {len(raw_items)} total")
+                            continue
+
+                        new_items = [it for it in items if it["id"] not in seen[q]]
+                        if new_items:
+                            for it in new_items:
+                                title = it["title"][:80]
+                                price = it.get("price") or ""
+                                log(f"NEW | {q} | {it['id']} | {price} | {title}")
+                                body = it["title"]
+                                if price:
+                                    body = f"{price} — {body}"
+                                body = f"{body}\n{it['link']}"
+                                notify(
+                                    f"eBay: {q}",
+                                    body,
+                                    url=it["link"],
+                                )
+                            seen[q] = seen[q] | ids
+                        else:
+                            log(f"{q} | {len(ids)} match / {len(raw_items)} total, no new")
+
+                    if stop["flag"]:
+                        break
+                    time.sleep(max(5.0, POLL_SECONDS + random.uniform(-_JITTER_SECONDS, _JITTER_SECONDS)))
+
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
+        except Exception as e:
+            if stop["flag"]:
+                break
+            log(f"session #{session_attempt} crashed, restarting in 10s: {type(e).__name__}: {e}")
+            time.sleep(10)
+    log("shutdown")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
