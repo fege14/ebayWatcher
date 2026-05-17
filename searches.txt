@@ -7,3 +7,5 @@
 # "LEGO-40893" etc., but not "Lego Star Wars Set".
 
 Lego 40893
+Lego 40892
+Lego 40917
