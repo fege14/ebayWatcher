@@ -94,8 +94,9 @@ def notify(title, message, url=None, priority="default", tags="package"):
 
 
 def search_url(query):
-    # _sop=10 = newly listed first
-    return f"https://www.ebay.de/sch/i.html?_nkw={quote_plus(query)}&_sop=10"
+    # _sop=10       = newly listed first
+    # LH_PrefLoc=3  = sellers located in the European Union only (filters out US/UK/Asia)
+    return f"https://www.ebay.de/sch/i.html?_nkw={quote_plus(query)}&_sop=10&LH_PrefLoc=3"
 
 
 # Card structure on the modern SRP:
