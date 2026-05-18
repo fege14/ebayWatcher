@@ -94,9 +94,14 @@ def notify(title, message, url=None, priority="default", tags="package"):
 
 
 def search_url(query):
-    # _sop=10       = newly listed first
-    # LH_PrefLoc=3  = sellers located in the European Union only (filters out US/UK/Asia)
-    return f"https://www.ebay.de/sch/i.html?_nkw={quote_plus(query)}&_sop=10&LH_PrefLoc=3"
+    # _sop=10 = newly listed first.
+    #
+    # NOTE: no LH_PrefLoc here on purpose. LH_PrefLoc=3 (Europäische Union)
+    # is a SHIPPING-preference filter, not a seller-location filter — it
+    # actively surfaces US sellers who ship to the EU. Probe data: with
+    # =3, 60/60 results were located in the US; without it, 21/29 were
+    # already EU. Location is filtered client-side via is_eu() instead.
+    return f"https://www.ebay.de/sch/i.html?_nkw={quote_plus(query)}&_sop=10"
 
 
 # Card structure on the modern SRP:
@@ -114,9 +119,13 @@ _EXTRACT_JS = r"""
     for (const titleEl of titleEls) {
         let node = titleEl;
         let link = null;
+        let card = null;
         for (let i = 0; i < 6 && node; i++) {
-            link = node.querySelector('a[href*="/itm/"]') || node.closest('a[href*="/itm/"]');
-            if (link) break;
+            link = link || node.querySelector('a[href*="/itm/"]') || node.closest('a[href*="/itm/"]');
+            if (!card && (node.classList?.contains('su-card-container') || /\bs-card\b/.test(node.className || ''))) {
+                card = node;
+            }
+            if (link && card) break;
             node = node.parentElement;
         }
         if (!link) continue;
@@ -135,11 +144,49 @@ _EXTRACT_JS = r"""
             if (p) { priceText = (p.innerText || p.textContent || '').trim(); break; }
             node = node.parentElement;
         }
-        out.push({ id: id, title: title, price: priceText, link: 'https://www.ebay.de/itm/' + id });
+        // Location: cards from non-Germany sellers show 'aus <Country>' as
+        // its own line. Germany (the site default) shows no such line, so
+        // an empty location implies Germany.
+        let location = '';
+        if (card) {
+            const cardText = card.innerText || '';
+            const loc = cardText.match(/(?:^|\n)aus ([^\n]+)/);
+            if (loc) location = loc[1].replace(/[⁣\s]+$/, '').trim();
+        }
+        out.push({
+            id: id,
+            title: title,
+            price: priceText,
+            location: location,
+            link: 'https://www.ebay.de/itm/' + id,
+        });
     }
     return out;
 }
 """
+
+# EU-27 country names as eBay.de renders them on SRP cards, lowercased to
+# substring stems. Cards from Germany show NO 'aus X' line, so an empty
+# location is treated as implicit Germany (allowed).
+_EU_LOCATION_STEMS = (
+    "deutschland",
+    "österreich", "belgien", "bulgarien", "kroatien", "zypern",
+    "tschech",   # Tschechien / Tschechische Republik
+    "dänemark", "estland", "finnland",
+    "frankreich", "griechenland", "ungarn", "irland",
+    "italien", "lettland", "litauen", "luxemburg", "malta",
+    "niederland",  # Niederlande / den Niederlanden
+    "polen", "portugal", "rumänien",
+    "slowak",    # Slowakei
+    "slowenien", "spanien", "schweden",
+)
+
+
+def is_eu(location: str) -> bool:
+    if not location:
+        return True  # implicit Germany
+    s = location.lower()
+    return any(stem in s for stem in _EU_LOCATION_STEMS)
 
 
 def dismiss_consent(page):
@@ -292,12 +339,14 @@ def main():
                             log(f"transient empty SRP | {q}")
                             continue
 
-                        items = [it for it in raw_items if title_matches(it.get("title", ""), q)]
+                        title_hits = [it for it in raw_items if title_matches(it.get("title", ""), q)]
+                        items = [it for it in title_hits if is_eu(it.get("location", ""))]
+                        non_eu = len(title_hits) - len(items)
                         ids = {it["id"] for it in items}
 
                         if seen[q] is None:
                             seen[q] = ids
-                            log(f"baseline {q} | {len(ids)} match / {len(raw_items)} total")
+                            log(f"baseline {q} | {len(ids)} EU / {len(title_hits)} title-match / {len(raw_items)} total (non-EU dropped: {non_eu})")
                             continue
 
                         new_items = [it for it in items if it["id"] not in seen[q]]
@@ -317,7 +366,7 @@ def main():
                                 )
                             seen[q] = seen[q] | ids
                         else:
-                            log(f"{q} | {len(ids)} match / {len(raw_items)} total, no new")
+                            log(f"{q} | {len(ids)} EU / {len(raw_items)} total, no new (non-EU dropped: {non_eu})")
 
                     if stop["flag"]:
                         break
