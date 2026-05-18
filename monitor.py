@@ -25,11 +25,47 @@ BROWSER_PATH = os.environ.get(
     r"C:\Users\rock2\Downloads\GoogleChromePortable\App\Chrome-bin\chrome.exe",
 )
 HEADLESS = os.environ.get("EBAY_HEADLESS", "1") == "1"
-# Residential proxy (optional). Required on GH Actions because cloud-runner
-# IPs get 403'd by eBay's Akamai edge. Locally leave unset → direct connect.
-PROXY_SERVER = os.environ.get("EBAY_PROXY_SERVER", "").strip()
+# Residential proxy pool (optional). Required on GH Actions because cloud-
+# runner IPs get 403'd by eBay's Akamai edge. Comma-separated host:port
+# entries; http:// is implied. Locally leave unset → direct connect.
+# Single-proxy EBAY_PROXY_SERVER is still honored for backwards-compat.
+PROXY_SERVERS = [
+    p.strip() for p in os.environ.get("EBAY_PROXY_SERVERS", "").split(",") if p.strip()
+]
+if not PROXY_SERVERS:
+    _single = os.environ.get("EBAY_PROXY_SERVER", "").strip()
+    if _single:
+        PROXY_SERVERS = [_single]
 PROXY_USER = os.environ.get("EBAY_PROXY_USER", "").strip()
 PROXY_PASS = os.environ.get("EBAY_PROXY_PASS", "").strip()
+
+# proxy host:port → unix-ts when usable again. Cleared on natural expiry.
+_proxy_cooldown: dict[str, float] = {}
+
+
+def pick_proxy(avoid: str | None = None) -> str | None:
+    """Pick a non-cooling proxy from the pool. If all are cooling, fall back
+    to the one whose cooldown expires soonest. Avoids `avoid` when possible."""
+    if not PROXY_SERVERS:
+        return None
+    now = time.time()
+    eligible = [p for p in PROXY_SERVERS if _proxy_cooldown.get(p, 0) <= now]
+    if not eligible:
+        eligible = [min(_proxy_cooldown, key=_proxy_cooldown.get)]
+    pool = [p for p in eligible if p != avoid] or eligible
+    return random.choice(pool)
+
+
+def cooldown_proxy(p: str | None, seconds: int = 1800):
+    if p:
+        _proxy_cooldown[p] = time.time() + seconds
+        log(f"proxy cooldown | {p} | {seconds}s")
+
+
+def proxy_slug(p: str | None) -> str:
+    if not p:
+        return "direct"
+    return re.sub(r"[^a-z0-9]+", "_", p.lower()).strip("_") or "direct"
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -248,10 +284,10 @@ def main():
             route.continue_()
 
     use_portable = pathlib.Path(BROWSER_PATH).exists()
-    proxy_label = PROXY_SERVER or "direct"
+    pool_label = f"{len(PROXY_SERVERS)} proxies" if PROXY_SERVERS else "direct"
     log(
         f"started | searches={len(searches)} | poll={POLL_SECONDS}s | "
-        f"chrome={'portable' if use_portable else 'bundled'} | proxy={proxy_label}"
+        f"chrome={'portable' if use_portable else 'bundled'} | proxy={pool_label}"
     )
     notify(
         "eBay monitor started",
@@ -260,14 +296,27 @@ def main():
         tags="bell",
     )
 
+    current_proxy: str | None = None
     session_attempt = 0
     while not stop["flag"]:
         session_attempt += 1
+        # Rotate away from the proxy that ran the previous session — if it
+        # was blocked we want a fresh IP; if it was fine, rotation still
+        # keeps load distributed across the pool.
+        current_proxy = pick_proxy(avoid=current_proxy)
+        session_label = current_proxy or "direct"
+        log(f"session #{session_attempt} | proxy={session_label}")
         try:
             with sync_playwright() as pw:
                 def _new_context():
+                    # Per-proxy profile dir: Akamai's _abck cookie binds to
+                    # the IP it was issued from, so reusing one proxy's
+                    # cookies on a different IP looks anomalous. Keep them
+                    # segregated so each proxy builds its own reputation.
+                    pdir = PROFILE_DIR / proxy_slug(current_proxy)
+                    pdir.mkdir(parents=True, exist_ok=True)
                     kwargs = dict(
-                        user_data_dir=str(PROFILE_DIR),
+                        user_data_dir=str(pdir),
                         headless=HEADLESS,
                         user_agent=UA,
                         locale="de-DE",
@@ -281,8 +330,8 @@ def main():
                     )
                     if use_portable:
                         kwargs["executable_path"] = BROWSER_PATH
-                    if PROXY_SERVER:
-                        proxy = {"server": PROXY_SERVER}
+                    if current_proxy:
+                        proxy = {"server": f"http://{current_proxy}"}
                         if PROXY_USER:
                             proxy["username"] = PROXY_USER
                         if PROXY_PASS:
@@ -300,6 +349,13 @@ def main():
                 ctx, page = _new_context()
                 browser_started = time.time()
                 consecutive_errors = 0
+                # Counts consecutive empty SRPs across queries within this
+                # session. Akamai blocks typically zero ALL queries at once,
+                # so a streak is a strong block signal. Escalation ladder:
+                #   3 → re-warm homepage (cookie refresh)
+                #   5 → recreate context (new Akamai session, same proxy)
+                #   8 → cooldown proxy + ntfy + raise to outer loop (rotate)
+                empty_streak = 0
 
                 while not stop["flag"]:
                     if time.time() - browser_started > _BROWSER_RECYCLE_SECONDS:
@@ -332,12 +388,35 @@ def main():
                                 raise RuntimeError(f"consecutive_errors={consecutive_errors}")
                             continue
 
-                        # Empty SRP usually means Akamai re-blocked or the page
-                        # didn't render in time — treat as transient (don't
-                        # touch baseline, don't alert).
                         if not raw_items:
-                            log(f"transient empty SRP | {q}")
+                            empty_streak += 1
+                            log(f"empty SRP | {q} | streak={empty_streak}")
+                            if empty_streak == 3:
+                                log("3 empty in a row — re-warming homepage")
+                                try:
+                                    warm_homepage(page)
+                                except Exception as e:
+                                    log(f"warm failed: {e}")
+                            elif empty_streak == 5:
+                                log("5 empty in a row — recreating context")
+                                try:
+                                    ctx.close()
+                                except Exception:
+                                    pass
+                                ctx, page = _new_context()
+                                browser_started = time.time()
+                            elif empty_streak >= 8:
+                                log(f"8 empty in a row — cooling proxy {session_label} and rotating")
+                                notify(
+                                    "eBay monitor degraded",
+                                    f"Sustained empty SRPs on {session_label} — rotating proxy",
+                                    priority="high",
+                                    tags="warning",
+                                )
+                                cooldown_proxy(current_proxy, 1800)
+                                raise RuntimeError(f"empty_streak={empty_streak}, rotating proxy")
                             continue
+                        empty_streak = 0
 
                         title_hits = [it for it in raw_items if title_matches(it.get("title", ""), q)]
                         items = [it for it in title_hits if is_eu(it.get("location", ""))]

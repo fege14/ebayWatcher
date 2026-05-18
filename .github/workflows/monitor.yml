@@ -28,9 +28,30 @@ jobs:
 
       - run: python -m playwright install --with-deps chromium
 
+      # Per-proxy Chromium profiles persist Akamai _abck/bm_sz cookies, so a
+      # rotating proxy reuses the reputation it built last run instead of
+      # starting cold. Each run writes a uniquely-keyed cache; restore-keys
+      # prefix match picks up the most recent.
+      - name: Restore browser profiles
+        uses: actions/cache/restore@v4
+        with:
+          path: profile
+          key: ebay-profile-${{ github.run_id }}
+          restore-keys: |
+            ebay-profile-
+
       - env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-          EBAY_PROXY_SERVER: ${{ secrets.EBAY_PROXY_SERVER }}
+          EBAY_PROXY_SERVERS: ${{ secrets.EBAY_PROXY_SERVERS }}
           EBAY_PROXY_USER: ${{ secrets.EBAY_PROXY_USER }}
           EBAY_PROXY_PASS: ${{ secrets.EBAY_PROXY_PASS }}
         run: python monitor.py
+
+      # if: always() so the profile is preserved even when the job is
+      # canceled by the next cron tick (cancel-in-progress).
+      - name: Save browser profiles
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: profile
+          key: ebay-profile-${{ github.run_id }}
